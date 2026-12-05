@@ -1,0 +1,214 @@
+name: layout-v4
+
+# PP-DocLayoutV4 (PaddleOCR-VL-1.8 layout model, ONNX) vs heron int8 vs heron fp32 on the layout benchmarks of
+# rounds 4 and 6-8: DocLayNet test and OmniDocBench English (round-4 scoring), D4LA, M6Doc, PubLayNet, ICDAR-2017
+# POD and DocBank (round-7/8 scoring). All three models run on the same pages in the same job (like-for-like CPU
+# time). Data stays in job scratch; the page lists with ground truth go between jobs through actions/cache only.
+# Uploaded: detections (model outputs), the parity summary and the report (aggregates).
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "smoke test: pages per set / shard (empty = full sets)"
+        default: ""
+      sets:
+        description: "JSON list of sets"
+        default: '["dln","odb","d4la","m6doc","publaynet","pod2017","docbank"]'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  HF_HUB_DISABLE_PROGRESS_BARS: "1"
+  V4_LIMIT: ${{ inputs.limit }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        ds: ${{ fromJSON(inputs.sets) }}
+        shard: [0, 1]
+        exclude:
+          - {ds: odb, shard: 1}
+          - {ds: d4la, shard: 1}
+          - {ds: m6doc, shard: 1}
+          - {ds: publaynet, shard: 1}
+          - {ds: pod2017, shard: 1}
+          - {ds: docbank, shard: 1}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          pip install -r order/requirements-core.txt onnxruntime==1.32.0 opencv-python-headless==5.1.0.95 PyYAML==6.0.3 pyarrow==21.0.0 pypdfium2==5.15.2
+          pip list 2>/dev/null | grep -i -E "^(onnxruntime|numpy|opencv|pillow|huggingface)"
+      - id: dlrs
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/dlrs
+          key: dlrs-2.84.0-models-v1
+      - if: steps.dlrs.outputs.cache-hit != 'true'
+        run: |
+          pip install docling-rs==2.84.0
+          python -c "from docling_rs import models as m; m.download_models(dest='/home/runner/dlrs', progress=False, enrichment=False)"
+      - run: ls -la /home/runner/dlrs/models | grep -i heron
+      - name: Data
+        run: |
+          D="$RUNNER_TEMP/data/${{ matrix.ds }}"
+          lim="${V4_LIMIT:-0}"
+          case "${{ matrix.ds }}" in
+            dln) python layout_v4/v4_data.py dln ${{ matrix.shard }} "$D" ;;
+            odb) python layout_v4/v4_data.py odb "$D" ;;
+            d4la|m6doc)
+              [ "$lim" = "0" ] && lim=3000
+              python order/layout/r7/r7_data.py ${{ matrix.ds }} "$D" "$lim"
+              python order/layout/r7/r7_fixgt.py ${{ matrix.ds }} "$D/pages.jsonl" ;;
+            publaynet)
+              [ "$lim" = "0" ] && lim=3000
+              python order/layout/r7/r7_data.py publaynet "$D" "$lim" ;;
+            pod2017|docbank)
+              [ "$lim" = "0" ] && lim=2000
+              python order/r8/layout/r8_data.py ${{ matrix.ds }} "$D" "$lim" ;;
+          esac
+          wc -l "$D/pages.jsonl"
+          mkdir -p "/home/runner/v4gt/${{ matrix.ds }}-${{ matrix.shard }}"
+          cp "$D/pages.jsonl" "/home/runner/v4gt/${{ matrix.ds }}-${{ matrix.shard }}/pages.jsonl"
+      - name: Three models on the same pages
+        run: |
+          nproc
+          python layout_v4/v4_run.py ${{ matrix.ds }} "$RUNNER_TEMP/data/${{ matrix.ds }}/pages.jsonl" 0 1 out
+          mv out/${{ matrix.ds }}-heron_int8-0.jsonl out/${{ matrix.ds }}-heron_int8-${{ matrix.shard }}.jsonl
+          mv out/${{ matrix.ds }}-heron-0.jsonl out/${{ matrix.ds }}-heron-${{ matrix.shard }}.jsonl
+          mv out/${{ matrix.ds }}-ppv4-0.jsonl out/${{ matrix.ds }}-ppv4-${{ matrix.shard }}.jsonl
+          wc -l out/*.jsonl
+      - uses: actions/cache/save@v4
+        with:
+          path: /home/runner/v4gt/${{ matrix.ds }}-${{ matrix.shard }}
+          key: v4gt-${{ matrix.ds }}-${{ matrix.shard }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v4det-${{ matrix.ds }}-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install (native Paddle path + ONNX path)
+        run: |
+          pip install paddlepaddle==3.3.1 paddleocr==3.8.0 paddlex==3.8.0 onnxruntime==1.32.0 pyarrow==21.0.0
+          C=$(pip freeze | grep -i "^opencv-contrib-python==" || echo "opencv-contrib-python")
+          pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python || true
+          pip install --no-deps "$C"
+          pip list 2>/dev/null | grep -i -E "^(paddle|onnxruntime|numpy|opencv|pyyaml)"
+      - name: OmniDocBench English pages
+        env:
+          V4_LIMIT: ""
+        run: python layout_v4/v4_data.py odb "$RUNNER_TEMP/odb"
+      - name: Parity on 40 pages
+        run: |
+          mkdir -p par
+          python layout_v4/v4_parity.py "$RUNNER_TEMP/odb/pages.jsonl" 40 par/v4_parity.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v4-parity
+          path: par/v4_parity.json
+
+  eval:
+    needs: [run, parity]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy==2.4.6 scipy==1.17.1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v4det-*
+          path: dets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: v4-parity
+          path: par
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/dln-0
+          key: v4gt-dln-0-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/dln-1
+          key: v4gt-dln-1-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/odb-0
+          key: v4gt-odb-0-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/d4la-0
+          key: v4gt-d4la-0-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/m6doc-0
+          key: v4gt-m6doc-0-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/publaynet-0
+          key: v4gt-publaynet-0-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/pod2017-0
+          key: v4gt-pod2017-0-${{ github.run_id }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/v4gt/docbank-0
+          key: v4gt-docbank-0-${{ github.run_id }}
+      - name: Score
+        run: |
+          mkdir -p data rep
+          for ds in dln odb d4la m6doc publaynet pod2017 docbank; do
+            mkdir -p data/$ds
+            cat /home/runner/v4gt/$ds-*/pages.jsonl > data/$ds/pages.jsonl 2>/dev/null || true
+            echo "$ds pages: $(wc -l < data/$ds/pages.jsonl)"
+          done
+          ls dets | head -40
+          python layout_v4/v4_eval.py data dets rep/v4.md rep/v4.json
+          if [ -f par/v4_parity.json ]; then
+            python -c "import json; s=json.load(open('par/v4_parity.json'))['summary']; print(json.dumps(s, indent=1))" > rep/parity.txt
+            { echo; echo "## ONNX vs native Paddle parity"; echo; echo '```'; cat rep/parity.txt; echo '```'; } >> rep/v4.md
+          fi
+          cat rep/v4.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v4-report
+          path: rep/
