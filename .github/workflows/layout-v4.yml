@@ -89,9 +89,11 @@ jobs:
         run: |
           nproc
           python layout_v4/v4_run.py ${{ matrix.ds }} "$RUNNER_TEMP/data/${{ matrix.ds }}/pages.jsonl" 0 1 out
-          mv out/${{ matrix.ds }}-heron_int8-0.jsonl out/${{ matrix.ds }}-heron_int8-${{ matrix.shard }}.jsonl
-          mv out/${{ matrix.ds }}-heron-0.jsonl out/${{ matrix.ds }}-heron-${{ matrix.shard }}.jsonl
-          mv out/${{ matrix.ds }}-ppv4-0.jsonl out/${{ matrix.ds }}-ppv4-${{ matrix.shard }}.jsonl
+          if [ "${{ matrix.shard }}" != "0" ]; then
+            for a in heron_int8 heron ppv4; do
+              mv "out/${{ matrix.ds }}-$a-0.jsonl" "out/${{ matrix.ds }}-$a-${{ matrix.shard }}.jsonl"
+            done
+          fi
           wc -l out/*.jsonl
       - uses: actions/cache/save@v4
         with:
